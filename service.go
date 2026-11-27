@@ -37,7 +37,36 @@ func (s *Service) Add(ctx context.Context, n *Nothing) (*Nothing, error)   { ret
 func (s *Service) Test(ctx context.Context, n *Nothing) (*Nothing, error)  { return &Nothing{}, nil }
 
 // ---- Admin: пока заглушки, реализуем на следующих этапах ----
-func (s *Service) Logging(n *Nothing, stream Admin_LoggingServer) error { return nil }
+// Logging подписывает клиента на поток событий и шлёт ему каждый Event,
+// пока клиент не отключится (или сервер не остановится).
+func (s *Service) Logging(_ *Nothing, stream Admin_LoggingServer) error {
+	ch := make(chan *Event, 100)
+
+	// Подписка: с этого момента notify() начнёт класть события в ch.
+	s.mu.Lock()
+	s.logSubs[ch] = struct{}{}
+	s.mu.Unlock()
+
+	// Отписка при выходе: после delete notify() уже не увидит ch.
+	defer func() {
+		s.mu.Lock()
+		delete(s.logSubs, ch)
+		s.mu.Unlock()
+	}()
+
+	for {
+		select {
+		case ev := <-ch:
+			err := stream.Send(ev)
+			if err != nil {
+				return status.Error(codes.Unavailable, "send error")
+			}
+		case <-stream.Context().Done():
+			return nil
+		}
+	}
+}
+
 func (s *Service) Statistics(in *StatInterval, stream Admin_StatisticsServer) error {
 	return nil
 }
