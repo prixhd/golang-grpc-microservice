@@ -4,9 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"strings"
 	sync "sync"
+	"time"
 
 	grpc "google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 )
 
 type statSub struct {
@@ -36,6 +42,108 @@ func (s *Service) Statistics(in *StatInterval, stream Admin_StatisticsServer) er
 	return nil
 }
 
+// ---- ACL ----
+
+// methodAllowed отвечает на вопрос: есть ли method среди разрешённых?
+// allowed — список из ACL для конкретного consumer, например
+// ["/main.Biz/Check", "/main.Biz/Add"] или ["/main.Biz/*"].
+// method — полное имя вызываемого метода, например "/main.Biz/Test".
+func methodAllowed(allowed []string, method string) bool {
+	for _, value := range allowed {
+		if (strings.HasSuffix(value, "*") && strings.HasPrefix(method, strings.TrimSuffix(value, "*"))) || value == method {
+			return true
+		}
+	}
+	return false
+}
+
+// authorize достаёт consumer из metadata и проверяет его права по ACL.
+// Возвращает имя consumer, если доступ разрешён.
+func (s *Service) authorize(ctx context.Context, method string) (string, error) {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return "", status.Error(codes.Unauthenticated, "no metadata")
+	}
+	vals := md.Get("consumer")
+	if len(vals) == 0 {
+		return "", status.Error(codes.Unauthenticated, "no consumer in metadata")
+	}
+	consumer := vals[0]
+
+	allowed, ok := s.acl[consumer]
+	if !ok {
+		return "", status.Errorf(codes.Unauthenticated, "unknown consumer %q", consumer)
+	}
+	if !methodAllowed(allowed, method) {
+		return "", status.Errorf(codes.Unauthenticated, "consumer %q has no access to %s", consumer, method)
+	}
+	return consumer, nil
+}
+
+// ---- рассылка событий подписчикам Logging и Statistics ----
+
+func (s *Service) notify(ctx context.Context, consumer, method string) {
+	host := ""
+	if p, ok := peer.FromContext(ctx); ok {
+		host = p.Addr.String() // адрес КЛИЕНТА, например 127.0.0.1:54321
+	}
+	ev := &Event{
+		Timestamp: time.Now().Unix(),
+		Consumer:  consumer,
+		Method:    method,
+		Host:      host,
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for ch := range s.logSubs {
+		select {
+		case ch <- ev:
+		default: // медленный подписчик не должен тормозить весь сервис
+		}
+	}
+	for sub := range s.statSubs {
+		sub.mu.Lock()
+		sub.byMethod[method]++
+		sub.byConsumer[consumer]++
+		sub.mu.Unlock()
+	}
+}
+
+// ---- интерсепторы ----
+
+// unaryInterceptor — для обычных вызовов (Biz: Check/Add/Test).
+func (s *Service) unaryInterceptor(
+	ctx context.Context,
+	req any,
+	info *grpc.UnaryServerInfo,
+	handler grpc.UnaryHandler,
+) (any, error) {
+	consumer, err := s.authorize(ctx, info.FullMethod)
+	if err != nil {
+		return nil, err
+	}
+	s.notify(ctx, consumer, info.FullMethod)
+	return handler(ctx, req)
+}
+
+// streamInterceptor — для потоковых вызовов (Admin: Logging/Statistics).
+func (s *Service) streamInterceptor(
+	srv any,
+	ss grpc.ServerStream,
+	info *grpc.StreamServerInfo,
+	handler grpc.StreamHandler,
+) error {
+	ctx := ss.Context()
+	consumer, err := s.authorize(ctx, info.FullMethod)
+	if err != nil {
+		return err
+	}
+	s.notify(ctx, consumer, info.FullMethod)
+	return handler(srv, ss)
+}
+
 func StartMyMicroservice(ctx context.Context, addr string, aclData string) error {
 	acl := map[string][]string{}
 	if err := json.Unmarshal([]byte(aclData), &acl); err != nil {
@@ -53,7 +161,10 @@ func StartMyMicroservice(ctx context.Context, addr string, aclData string) error
 		statSubs: make(map[*statSub]struct{}),
 	}
 
-	server := grpc.NewServer()
+	server := grpc.NewServer(
+		grpc.UnaryInterceptor(svc.unaryInterceptor),
+		grpc.StreamInterceptor(svc.streamInterceptor),
+	)
 	RegisterAdminServer(server, svc)
 	RegisterBizServer(server, svc)
 
