@@ -31,23 +31,17 @@ type Service struct {
 	statSubs map[*statSub]struct{}
 }
 
-// ---- Biz: бизнес-логика, ничего не делает ----
 func (s *Service) Check(ctx context.Context, n *Nothing) (*Nothing, error) { return &Nothing{}, nil }
 func (s *Service) Add(ctx context.Context, n *Nothing) (*Nothing, error)   { return &Nothing{}, nil }
 func (s *Service) Test(ctx context.Context, n *Nothing) (*Nothing, error)  { return &Nothing{}, nil }
 
-// ---- Admin: пока заглушки, реализуем на следующих этапах ----
-// Logging подписывает клиента на поток событий и шлёт ему каждый Event,
-// пока клиент не отключится (или сервер не остановится).
 func (s *Service) Logging(_ *Nothing, stream Admin_LoggingServer) error {
 	ch := make(chan *Event, 100)
 
-	// Подписка: с этого момента notify() начнёт класть события в ch.
 	s.mu.Lock()
 	s.logSubs[ch] = struct{}{}
 	s.mu.Unlock()
 
-	// Отписка при выходе: после delete notify() уже не увидит ch.
 	defer func() {
 		s.mu.Lock()
 		delete(s.logSubs, ch)
@@ -59,7 +53,7 @@ func (s *Service) Logging(_ *Nothing, stream Admin_LoggingServer) error {
 		case ev := <-ch:
 			err := stream.Send(ev)
 			if err != nil {
-				return status.Error(codes.Unavailable, "send error")
+				return err
 			}
 		case <-stream.Context().Done():
 			return nil
@@ -68,15 +62,48 @@ func (s *Service) Logging(_ *Nothing, stream Admin_LoggingServer) error {
 }
 
 func (s *Service) Statistics(in *StatInterval, stream Admin_StatisticsServer) error {
-	return nil
+	sub := &statSub{
+		byMethod:   make(map[string]uint64),
+		byConsumer: make(map[string]uint64),
+	}
+
+	s.mu.Lock()
+	s.statSubs[sub] = struct{}{}
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.statSubs, sub)
+		s.mu.Unlock()
+	}()
+
+	ticker := time.NewTicker(time.Duration(in.GetIntervalSeconds()) * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			sub.mu.Lock()
+			m := sub.byMethod
+			c := sub.byConsumer
+			sub.byMethod = make(map[string]uint64)
+			sub.byConsumer = make(map[string]uint64)
+			sub.mu.Unlock()
+
+			err := stream.Send(&Stat{
+				Timestamp:  time.Now().Unix(),
+				ByMethod:   m,
+				ByConsumer: c,
+			})
+			if err != nil {
+				return err
+			}
+		case <-stream.Context().Done():
+			return nil
+		}
+	}
 }
 
-// ---- ACL ----
-
-// methodAllowed отвечает на вопрос: есть ли method среди разрешённых?
-// allowed — список из ACL для конкретного consumer, например
-// ["/main.Biz/Check", "/main.Biz/Add"] или ["/main.Biz/*"].
-// method — полное имя вызываемого метода, например "/main.Biz/Test".
 func methodAllowed(allowed []string, method string) bool {
 	for _, value := range allowed {
 		if (strings.HasSuffix(value, "*") && strings.HasPrefix(method, strings.TrimSuffix(value, "*"))) || value == method {
@@ -86,8 +113,6 @@ func methodAllowed(allowed []string, method string) bool {
 	return false
 }
 
-// authorize достаёт consumer из metadata и проверяет его права по ACL.
-// Возвращает имя consumer, если доступ разрешён.
 func (s *Service) authorize(ctx context.Context, method string) (string, error) {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
@@ -109,12 +134,10 @@ func (s *Service) authorize(ctx context.Context, method string) (string, error) 
 	return consumer, nil
 }
 
-// ---- рассылка событий подписчикам Logging и Statistics ----
-
 func (s *Service) notify(ctx context.Context, consumer, method string) {
 	host := ""
 	if p, ok := peer.FromContext(ctx); ok {
-		host = p.Addr.String() // адрес КЛИЕНТА, например 127.0.0.1:54321
+		host = p.Addr.String()
 	}
 	ev := &Event{
 		Timestamp: time.Now().Unix(),
@@ -129,7 +152,7 @@ func (s *Service) notify(ctx context.Context, consumer, method string) {
 	for ch := range s.logSubs {
 		select {
 		case ch <- ev:
-		default: // медленный подписчик не должен тормозить весь сервис
+		default:
 		}
 	}
 	for sub := range s.statSubs {
@@ -140,9 +163,6 @@ func (s *Service) notify(ctx context.Context, consumer, method string) {
 	}
 }
 
-// ---- интерсепторы ----
-
-// unaryInterceptor — для обычных вызовов (Biz: Check/Add/Test).
 func (s *Service) unaryInterceptor(
 	ctx context.Context,
 	req any,
@@ -157,7 +177,6 @@ func (s *Service) unaryInterceptor(
 	return handler(ctx, req)
 }
 
-// streamInterceptor — для потоковых вызовов (Admin: Logging/Statistics).
 func (s *Service) streamInterceptor(
 	srv any,
 	ss grpc.ServerStream,
@@ -201,7 +220,7 @@ func StartMyMicroservice(ctx context.Context, addr string, aclData string) error
 
 	go func() {
 		<-ctx.Done()
-		server.Stop() // закрывает listener и освобождает порт
+		server.Stop()
 	}()
 
 	return nil
